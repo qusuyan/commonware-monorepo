@@ -29,6 +29,18 @@ pub trait UnmerkleizedBatch<Db: ?Sized>: Sized {
     ) -> impl Future<Output = Result<Self::Merkleized, Error<Self::Family>>>;
 }
 
+/// Unmerkleized batch with latency breakdown collection.
+#[cfg(feature = "bench-breakdown")]
+pub trait UnmerkleizedBatchBreakdown<Db: ?Sized>: UnmerkleizedBatch<Db> {
+    /// Resolve mutations, compute the new root, and record detailed breakdown timings into `breakdown`.
+    fn merkleize_breakdown(
+        self,
+        db: &Db,
+        metadata: Option<Self::Metadata>,
+        breakdown: &mut crate::qmdb::breakdown::MerkleizeBreakdown,
+    ) -> impl Future<Output = Result<Self::Merkleized, Error<Self::Family>>>;
+}
+
 /// Merkleized batch of operations.
 pub trait MerkleizedBatch: Sized {
     type Digest: Digest;

@@ -1022,6 +1022,8 @@ where
         mut prefetched: Option<PrefetchedCandidates<F, U>>,
         mut fill_candidates: impl FnMut(Location<F>, u64, usize, &mut Vec<Location<F>>) -> Location<F>,
         db: &Db<F, E, C, I, H, U, N, S>,
+        #[cfg(feature = "bench-breakdown")]
+        mut breakdown: Option<&mut crate::qmdb::breakdown::MerkleizeBreakdown>,
     ) -> Result<Arc<MerkleizedBatch<F, H::Digest, U, S>>, crate::qmdb::Error<F>>
     where
         E: Context,
@@ -1031,6 +1033,10 @@ where
         // Floor raise.
         // Steps = user_steps + 1 (+1 for previous commit becoming inactive).
         let total_steps = user_steps + 1;
+        #[cfg(feature = "bench-breakdown")]
+        if let Some(bd) = breakdown.as_deref_mut() {
+            bd.floor_steps_requested = total_steps;
+        }
         let total_active_keys = self.base_active_keys as isize + active_keys_delta;
         let mut floor = self.base_inactivity_floor_loc;
 
@@ -1095,6 +1101,8 @@ where
                     }
                     None => (Vec::with_capacity(limit), Vec::new()),
                 };
+                #[cfg(feature = "bench-breakdown")]
+                let t_scan = breakdown.as_ref().map(|_| std::time::Instant::now());
                 if candidates.len() < limit {
                     scan_from = fill_candidates(
                         scan_from,
@@ -1102,6 +1110,10 @@ where
                         limit - candidates.len(),
                         &mut candidates,
                     );
+                }
+                #[cfg(feature = "bench-breakdown")]
+                if let Some(bd) = breakdown.as_deref_mut() {
+                    bd.floor_scan_ns += t_scan.unwrap().elapsed().as_nanos() as u64;
                 }
                 if candidates.is_empty() {
                     break;
@@ -1122,10 +1134,16 @@ where
                 assert!(pf_count <= candidates.len());
                 let mut read_candidates: Vec<Location<F>> = Vec::with_capacity(candidates.len());
                 read_candidates.extend_from_slice(&candidates[..pf_count]);
+                #[cfg(feature = "bench-breakdown")]
+                let t_filter = breakdown.as_ref().map(|_| std::time::Instant::now());
                 for candidate in &candidates[pf_count..] {
                     if !sorted_contains(&superseded_locs, &mut superseded_cursor, candidate) {
                         read_candidates.push(*candidate);
                     }
+                }
+                #[cfg(feature = "bench-breakdown")]
+                if let Some(bd) = breakdown.as_deref_mut() {
+                    bd.floor_scan_ns += t_filter.unwrap().elapsed().as_nanos() as u64;
                 }
                 let (resolved, outcomes): (_, Vec<Vec<FloorOutcome<F>>>) =
                     if read_candidates.is_empty() {
@@ -1137,13 +1155,26 @@ where
                         let live = &read_candidates[pf_count..];
                         let mut resolved = pf_shards;
                         if !live.is_empty() {
+                            #[cfg(feature = "bench-breakdown")]
+                            let t_read = breakdown.as_ref().map(|_| std::time::Instant::now());
                             resolved.extend(self.read_ops_sharded(live, &ops, &db.log).await?);
+                            #[cfg(feature = "bench-breakdown")]
+                            if let Some(bd) = breakdown.as_deref_mut() {
+                                bd.floor_read_ns += t_read.unwrap().elapsed().as_nanos() as u64;
+                                bd.floor_candidates_read += live.len() as u64;
+                            }
                         }
 
                         // Classification is the first consumer of the sorted diff. By now the
                         // sort has overlapped the fill and read above.
                         if let Some(job) = diff_sort.take() {
+                            #[cfg(feature = "bench-breakdown")]
+                            let t_sort = breakdown.as_ref().map(|_| std::time::Instant::now());
                             diff = job.await;
+                            #[cfg(feature = "bench-breakdown")]
+                            if let Some(bd) = breakdown.as_deref_mut() {
+                                bd.diff_sort_await_ns += t_sort.unwrap().elapsed().as_nanos() as u64;
+                            }
                         }
 
                         // Classify read candidates against the pre-raise state (see
@@ -1207,6 +1238,8 @@ where
                             offset += chunk.len();
                             chunks.extend(locs.chunks(target).zip(chunk.chunks(target)));
                         }
+                        #[cfg(feature = "bench-breakdown")]
+                        let t_classify = breakdown.as_ref().map(|_| std::time::Instant::now());
                         let outcomes = manual.map_collect_vec(chunks, |(chunk_locs, chunk_ops)| {
                             chunk_locs
                                 .iter()
@@ -1214,6 +1247,10 @@ where
                                 .map(|(loc, op)| classify(*loc, op))
                                 .collect()
                         });
+                        #[cfg(feature = "bench-breakdown")]
+                        if let Some(bd) = breakdown.as_deref_mut() {
+                            bd.floor_classify_move_ns += t_classify.unwrap().elapsed().as_nanos() as u64;
+                        }
                         (resolved, outcomes)
                     };
 
@@ -1223,6 +1260,8 @@ where
                 let mut outcomes = outcomes.into_iter().flatten();
                 let mut reads = resolved.into_iter().flatten();
                 let mut pending = read_candidates.iter().peekable();
+                #[cfg(feature = "bench-breakdown")]
+                let t_move = breakdown.as_ref().map(|_| std::time::Instant::now());
                 for candidate in candidates {
                     floor = Location::new(*candidate + 1);
                     if pending.next_if(|&&pending| pending == candidate).is_none() {
@@ -1262,6 +1301,11 @@ where
                         break;
                     }
                 }
+                #[cfg(feature = "bench-breakdown")]
+                if let Some(bd) = breakdown.as_deref_mut() {
+                    bd.floor_classify_move_ns += t_move.unwrap().elapsed().as_nanos() as u64;
+                    bd.floor_ops_moved = moved;
+                }
             }
         } else {
             // DB is empty after this batch; raise floor to tip.
@@ -1272,7 +1316,13 @@ where
         // The floor raise may have exited without classifying any candidate (or been skipped
         // entirely). Every path below needs the sorted diff.
         if let Some(job) = diff_sort.take() {
+            #[cfg(feature = "bench-breakdown")]
+            let t_sort = breakdown.as_ref().map(|_| std::time::Instant::now());
             diff = job.await;
+            #[cfg(feature = "bench-breakdown")]
+            if let Some(bd) = breakdown.as_deref_mut() {
+                bd.diff_sort_await_ns += t_sort.unwrap().elapsed().as_nanos() as u64;
+            }
         }
 
         // Merge the floor raise's new diff entries as one job on the strategy: nothing below
@@ -1302,6 +1352,12 @@ where
         // parent already contains all prior batches' Merkle state, so we only
         // add THIS batch's operations. Parent operations are never re-cloned,
         // re-encoded, or re-hashed.
+        #[cfg(feature = "bench-breakdown")]
+        let t_merkleize = breakdown.as_ref().map(|_| std::time::Instant::now());
+        #[cfg(feature = "bench-breakdown")]
+        if let Some(bd) = breakdown.as_deref_mut() {
+            bd.final_ops_len = ops.len() as u64;
+        }
         let leaves = Location::new(self.base_size + ops.len() as u64);
         let inactive_peaks = db.inactive_peaks(leaves, floor);
 
@@ -1313,6 +1369,10 @@ where
             .await?;
         if let Some(job) = diff_merge.take() {
             diff = job.await;
+        }
+        #[cfg(feature = "bench-breakdown")]
+        if let Some(bd) = breakdown.as_deref_mut() {
+            bd.ops_tree_merkleize_ns += t_merkleize.unwrap().elapsed().as_nanos() as u64;
         }
 
         let ancestor_diffs: Vec<_> = self.ancestors.iter().map(|a| Arc::clone(&a.diff)).collect();
@@ -1604,6 +1664,8 @@ where
                 staged_updates,
                 Some(prefetched),
                 |floor, tip, limit, out| fill_candidates(&db.bitmap, floor, tip, limit, out),
+                #[cfg(feature = "bench-breakdown")]
+                None,
             )
             .await
     }
@@ -1734,9 +1796,14 @@ where
     {
         let (batch, staged_updates) = self.resolve_updates(updates, upserts, db.strategy());
         batch
-            .merkleize_with_floor_scan(db, metadata, staged_updates, |floor, tip, limit, out| {
-                fill_candidates(&db.bitmap, floor, tip, limit, out)
-            })
+            .merkleize_with_floor_scan(
+                db,
+                metadata,
+                staged_updates,
+                |floor, tip, limit, out| fill_candidates(&db.bitmap, floor, tip, limit, out),
+                #[cfg(feature = "bench-breakdown")]
+                None,
+            )
             .await
     }
 }
@@ -1996,6 +2063,32 @@ where
             StagedUpdates::<F, update::Unordered<K, V>>::new(),
             None,
             |floor, tip, limit, out| fill_candidates(&db.bitmap, floor, tip, limit, out),
+            #[cfg(feature = "bench-breakdown")]
+            None,
+        )
+        .await
+    }
+
+    /// Like [`merkleize`](Self::merkleize), but records detailed breakdown timings and counters.
+    #[cfg(feature = "bench-breakdown")]
+    pub async fn merkleize_breakdown<E, C, I, const N: usize>(
+        self,
+        db: &Db<F, E, C, I, H, update::Unordered<K, V>, N, S>,
+        metadata: Option<V::Value>,
+        breakdown: &mut crate::qmdb::breakdown::MerkleizeBreakdown,
+    ) -> Result<Arc<MerkleizedBatch<F, H::Digest, update::Unordered<K, V>, S>>, crate::qmdb::Error<F>>
+    where
+        E: Context,
+        C: Mutable<Item = Operation<F, update::Unordered<K, V>>>,
+        I: UnorderedIndex<Value = Location<F>>,
+    {
+        self.merkleize_with_floor_scan(
+            db,
+            metadata,
+            StagedUpdates::<F, update::Unordered<K, V>>::new(),
+            None,
+            |floor, tip, limit, out| fill_candidates(&db.bitmap, floor, tip, limit, out),
+            Some(breakdown),
         )
         .await
     }
@@ -2019,6 +2112,8 @@ where
         staged_updates: StagedUpdates<F, update::Unordered<K, V>>,
         prefetched: Option<PrefetchedCandidates<F, update::Unordered<K, V>>>,
         fill_candidates: impl FnMut(Location<F>, u64, usize, &mut Vec<Location<F>>) -> Location<F>,
+        #[cfg(feature = "bench-breakdown")]
+        mut breakdown: Option<&mut crate::qmdb::breakdown::MerkleizeBreakdown>,
     ) -> Result<Arc<MerkleizedBatch<F, H::Digest, update::Unordered<K, V>, S>>, crate::qmdb::Error<F>>
     where
         E: Context,
@@ -2028,8 +2123,25 @@ where
         let (mut mutations, m) = self.into_parts();
 
         // Resolve existing keys.
+        #[cfg(feature = "bench-breakdown")]
+        let t_probe = breakdown.as_ref().map(|_| std::time::Instant::now());
         let locations = m.gather_existing_locations(&mutations, db, false);
+        #[cfg(feature = "bench-breakdown")]
+        if let Some(bd) = breakdown.as_deref_mut() {
+            bd.index_probe_ns += t_probe.unwrap().elapsed().as_nanos() as u64;
+            bd.existing_locs_read += locations.len() as u64;
+        }
+
+        #[cfg(feature = "bench-breakdown")]
+        let t_read = breakdown.as_ref().map(|_| std::time::Instant::now());
         let results = m.read_ops(&locations, &[], &db.log).await?;
+        #[cfg(feature = "bench-breakdown")]
+        if let Some(bd) = breakdown.as_deref_mut() {
+            bd.journal_read_ns += t_read.unwrap().elapsed().as_nanos() as u64;
+        }
+
+        #[cfg(feature = "bench-breakdown")]
+        let t_opgen = breakdown.as_ref().map(|_| std::time::Instant::now());
 
         // Generate user mutation operations.
         let mut ops: Vec<Operation<F, update::Unordered<K, V>>> =
@@ -2164,6 +2276,15 @@ where
                 },
             ));
             active_keys_delta += 1;
+            #[cfg(feature = "bench-breakdown")]
+            if std::env::var("QMDB_BREAKDOWN_CHARGE_CREATE_STEPS").is_ok_and(|v| v == "1" || v == "true") {
+                user_steps += 1;
+            }
+        }
+
+        #[cfg(feature = "bench-breakdown")]
+        if let Some(bd) = breakdown.as_deref_mut() {
+            bd.op_gen_ns += t_opgen.unwrap().elapsed().as_nanos() as u64;
         }
 
         // Remaining phases: floor raise, CommitFloor, journal, diff merge.
@@ -2177,6 +2298,8 @@ where
             prefetched,
             fill_candidates,
             db,
+            #[cfg(feature = "bench-breakdown")]
+            breakdown,
         )
         .await
     }
@@ -2213,6 +2336,31 @@ where
             metadata,
             StagedUpdates::<F, update::Ordered<K, V>>::new(),
             |floor, tip, limit, out| fill_candidates(&db.bitmap, floor, tip, limit, out),
+            #[cfg(feature = "bench-breakdown")]
+            None,
+        )
+        .await
+    }
+
+    /// Like [`merkleize`](Self::merkleize), but records detailed breakdown timings and counters.
+    #[cfg(feature = "bench-breakdown")]
+    pub async fn merkleize_breakdown<E, C, I, const N: usize>(
+        self,
+        db: &Db<F, E, C, I, H, update::Ordered<K, V>, N, S>,
+        metadata: Option<V::Value>,
+        breakdown: &mut crate::qmdb::breakdown::MerkleizeBreakdown,
+    ) -> Result<Arc<MerkleizedBatch<F, H::Digest, update::Ordered<K, V>, S>>, crate::qmdb::Error<F>>
+    where
+        E: Context,
+        C: Mutable<Item = Operation<F, update::Ordered<K, V>>>,
+        I: OrderedIndex<Value = Location<F>>,
+    {
+        self.merkleize_with_floor_scan(
+            db,
+            metadata,
+            StagedUpdates::<F, update::Ordered<K, V>>::new(),
+            |floor, tip, limit, out| fill_candidates(&db.bitmap, floor, tip, limit, out),
+            Some(breakdown),
         )
         .await
     }
@@ -2234,6 +2382,8 @@ where
         metadata: Option<V::Value>,
         staged_updates: StagedUpdates<F, update::Ordered<K, V>>,
         fill_candidates: impl FnMut(Location<F>, u64, usize, &mut Vec<Location<F>>) -> Location<F>,
+        #[cfg(feature = "bench-breakdown")]
+        mut breakdown: Option<&mut crate::qmdb::breakdown::MerkleizeBreakdown>,
     ) -> Result<Arc<MerkleizedBatch<F, H::Digest, update::Ordered<K, V>, S>>, crate::qmdb::Error<F>>
     where
         E: Context,
@@ -2243,7 +2393,14 @@ where
         let (mut mutations, m) = self.into_parts();
 
         // Resolve existing keys.
+        #[cfg(feature = "bench-breakdown")]
+        let t_probe1 = breakdown.as_ref().map(|_| std::time::Instant::now());
         let locations = m.gather_existing_locations(&mutations, db, true);
+        #[cfg(feature = "bench-breakdown")]
+        if let Some(bd) = breakdown.as_deref_mut() {
+            bd.index_probe_ns += t_probe1.unwrap().elapsed().as_nanos() as u64;
+            bd.existing_locs_read += locations.len() as u64;
+        }
 
         // Classify mutations into deleted, created, updated. `next_candidates` and
         // `prev_candidates` are built as unsorted `Vec`s here and sorted+deduped once below,
@@ -2253,9 +2410,17 @@ where
         let mut deleted: Vec<(K, Location<F>)> = Vec::new();
         let mut updated: Vec<(K, V::Value, Location<F>)> = Vec::new();
 
-        for (op, &old_loc) in m
-            .read_ops(&locations, &[], &db.log)
-            .await?
+        #[cfg(feature = "bench-breakdown")]
+        let t_read1 = breakdown.as_ref().map(|_| std::time::Instant::now());
+        let read_results = m.read_ops(&locations, &[], &db.log).await?;
+        #[cfg(feature = "bench-breakdown")]
+        if let Some(bd) = breakdown.as_deref_mut() {
+            bd.journal_read_ns += t_read1.unwrap().elapsed().as_nanos() as u64;
+        }
+
+        #[cfg(feature = "bench-breakdown")]
+        let t_opgen1 = breakdown.as_ref().map(|_| std::time::Instant::now());
+        for (op, &old_loc) in read_results
             .into_iter()
             .zip(&locations)
         {
@@ -2327,8 +2492,14 @@ where
         }
         db.strategy()
             .sort_by(&mut created, |(a, _, _), (b, _, _)| a.cmp(b));
+        #[cfg(feature = "bench-breakdown")]
+        if let Some(bd) = breakdown.as_deref_mut() {
+            bd.op_gen_ns += t_opgen1.unwrap().elapsed().as_nanos() as u64;
+        }
 
         // Look up prev_translated_key for created/deleted keys.
+        #[cfg(feature = "bench-breakdown")]
+        let t_probe2 = breakdown.as_ref().map(|_| std::time::Instant::now());
         let mut prev_locations = Vec::new();
         for key in deleted
             .iter()
@@ -2342,9 +2513,22 @@ where
         }
         prev_locations.sort();
         prev_locations.dedup();
+        #[cfg(feature = "bench-breakdown")]
+        if let Some(bd) = breakdown.as_deref_mut() {
+            bd.index_probe_ns += t_probe2.unwrap().elapsed().as_nanos() as u64;
+            bd.prev_locs_read += prev_locations.len() as u64;
+        }
 
+        #[cfg(feature = "bench-breakdown")]
+        let t_read2 = breakdown.as_ref().map(|_| std::time::Instant::now());
         let prev_results = m.read_ops(&prev_locations, &[], &db.log).await?;
+        #[cfg(feature = "bench-breakdown")]
+        if let Some(bd) = breakdown.as_deref_mut() {
+            bd.journal_read_ns += t_read2.unwrap().elapsed().as_nanos() as u64;
+        }
 
+        #[cfg(feature = "bench-breakdown")]
+        let t_opgen2 = breakdown.as_ref().map(|_| std::time::Instant::now());
         for (op, &old_loc) in prev_results.into_iter().zip(&prev_locations) {
             let data = match op {
                 Operation::Update(data) => data,
@@ -2590,6 +2774,11 @@ where
             .filter_map(|(_, entry)| entry.base_old_loc())
             .collect();
 
+        #[cfg(feature = "bench-breakdown")]
+        if let Some(bd) = breakdown.as_deref_mut() {
+            bd.op_gen_ns += t_opgen2.unwrap().elapsed().as_nanos() as u64;
+        }
+
         // Remaining phases: floor raise, CommitFloor, journal, diff merge.
         m.finish(
             ops,
@@ -2601,6 +2790,8 @@ where
             None,
             fill_candidates,
             db,
+            #[cfg(feature = "bench-breakdown")]
+            breakdown,
         )
         .await
     }
@@ -3010,6 +3201,59 @@ mod trait_impls {
             metadata: Option<V::Value>,
         ) -> impl Future<Output = Result<Self::Merkleized, crate::qmdb::Error<F>>> {
             self.merkleize(db, metadata)
+        }
+    }
+
+    #[cfg(feature = "bench-breakdown")]
+    use crate::qmdb::any::traits::UnmerkleizedBatchBreakdown;
+
+    #[cfg(feature = "bench-breakdown")]
+    impl<F, K, V, H, E, C, I, const N: usize, S>
+        UnmerkleizedBatchBreakdown<Db<F, E, C, I, H, update::Unordered<K, V>, N, S>>
+        for UnmerkleizedBatch<F, H, update::Unordered<K, V>, S>
+    where
+        F: Family,
+        K: Key,
+        V: ValueEncoding + 'static,
+        H: Hasher,
+        E: Context,
+        C: Mutable<Item = Operation<F, update::Unordered<K, V>>>,
+        I: UnorderedIndex<Value = Location<F>>,
+        S: Strategy,
+        Operation<F, update::Unordered<K, V>>: Codec,
+    {
+        fn merkleize_breakdown(
+            self,
+            db: &Db<F, E, C, I, H, update::Unordered<K, V>, N, S>,
+            metadata: Option<V::Value>,
+            breakdown: &mut crate::qmdb::breakdown::MerkleizeBreakdown,
+        ) -> impl Future<Output = Result<Self::Merkleized, crate::qmdb::Error<F>>> {
+            self.merkleize_breakdown(db, metadata, breakdown)
+        }
+    }
+
+    #[cfg(feature = "bench-breakdown")]
+    impl<F, K, V, H, E, C, I, const N: usize, S>
+        UnmerkleizedBatchBreakdown<Db<F, E, C, I, H, update::Ordered<K, V>, N, S>>
+        for UnmerkleizedBatch<F, H, update::Ordered<K, V>, S>
+    where
+        F: Family,
+        K: Key,
+        V: ValueEncoding + 'static,
+        H: Hasher,
+        E: Context,
+        C: Mutable<Item = Operation<F, update::Ordered<K, V>>>,
+        I: OrderedIndex<Value = Location<F>>,
+        S: Strategy,
+        Operation<F, update::Ordered<K, V>>: Codec,
+    {
+        fn merkleize_breakdown(
+            self,
+            db: &Db<F, E, C, I, H, update::Ordered<K, V>, N, S>,
+            metadata: Option<V::Value>,
+            breakdown: &mut crate::qmdb::breakdown::MerkleizeBreakdown,
+        ) -> impl Future<Output = Result<Self::Merkleized, crate::qmdb::Error<F>>> {
+            self.merkleize_breakdown(db, metadata, breakdown)
         }
     }
 

@@ -84,6 +84,8 @@ use thiserror::Error;
 pub mod any;
 pub mod batch_chain;
 pub(crate) mod bitmap;
+#[cfg(feature = "bench-breakdown")]
+pub mod breakdown;
 pub(crate) mod compact;
 #[cfg(test)]
 mod conformance;

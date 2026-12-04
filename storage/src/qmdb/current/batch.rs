@@ -523,9 +523,18 @@ where
                 staged_updates,
                 Some(prefetched),
                 |floor, tip, limit, out| fill_candidates(&bitmap_parent, floor, tip, limit, out),
+                #[cfg(feature = "bench-breakdown")]
+                None,
             )
             .await?;
-        compute_current_layer(inner, db, &grafted_parent, &bitmap_parent).await
+        compute_current_layer(
+            inner,
+            db,
+            &grafted_parent,
+            &bitmap_parent,
+            #[cfg(feature = "bench-breakdown")]
+            None,
+        ).await
     }
 }
 
@@ -580,9 +589,18 @@ where
                 metadata,
                 staged_updates,
                 |floor, tip, limit, out| fill_candidates(&bitmap_parent, floor, tip, limit, out),
+                #[cfg(feature = "bench-breakdown")]
+                None,
             )
             .await?;
-        compute_current_layer(inner, db, &grafted_parent, &bitmap_parent).await
+        compute_current_layer(
+            inner,
+            db,
+            &grafted_parent,
+            &bitmap_parent,
+            #[cfg(feature = "bench-breakdown")]
+            None,
+        ).await
     }
 }
 
@@ -625,9 +643,49 @@ where
                 StagedUpdates::<F, update::Unordered<K, V>>::new(),
                 None,
                 |floor, tip, limit, out| fill_candidates(&bitmap_parent, floor, tip, limit, out),
+                #[cfg(feature = "bench-breakdown")]
+                None,
             )
             .await?;
-        compute_current_layer(inner, db, &grafted_parent, &bitmap_parent).await
+        compute_current_layer(
+            inner,
+            db,
+            &grafted_parent,
+            &bitmap_parent,
+            #[cfg(feature = "bench-breakdown")]
+            None,
+        ).await
+    }
+
+    /// Like [`merkleize`](Self::merkleize), but records detailed breakdown timings and counters.
+    #[cfg(feature = "bench-breakdown")]
+    pub async fn merkleize_breakdown<E, C, I>(
+        self,
+        db: &super::db::Db<F, E, C, I, H, update::Unordered<K, V>, N, S>,
+        metadata: Option<V::Value>,
+        breakdown: &mut crate::qmdb::breakdown::MerkleizeBreakdown,
+    ) -> Result<Arc<MerkleizedBatch<F, H::Digest, update::Unordered<K, V>, N, S>>, Error<F>>
+    where
+        E: Context,
+        C: Mutable<Item = Operation<F, update::Unordered<K, V>>>,
+        I: UnorderedIndex<Value = Location<F>> + 'static,
+    {
+        let Self {
+            inner,
+            grafted_parent,
+            bitmap_parent,
+        } = self;
+        let inner = inner
+            .merkleize_with_floor_scan(
+                &db.any,
+                metadata,
+                StagedUpdates::<F, update::Unordered<K, V>>::new(),
+                None,
+                |floor, tip, limit, out| fill_candidates(&bitmap_parent, floor, tip, limit, out),
+                Some(breakdown),
+            )
+            .await?;
+        compute_current_layer(inner, db, &grafted_parent, &bitmap_parent, Some(breakdown)).await
     }
 }
 
@@ -669,9 +727,48 @@ where
                 metadata,
                 StagedUpdates::<F, update::Ordered<K, V>>::new(),
                 |floor, tip, limit, out| fill_candidates(&bitmap_parent, floor, tip, limit, out),
+                #[cfg(feature = "bench-breakdown")]
+                None,
             )
             .await?;
-        compute_current_layer(inner, db, &grafted_parent, &bitmap_parent).await
+        compute_current_layer(
+            inner,
+            db,
+            &grafted_parent,
+            &bitmap_parent,
+            #[cfg(feature = "bench-breakdown")]
+            None,
+        ).await
+    }
+
+    /// Like [`merkleize`](Self::merkleize), but records detailed breakdown timings and counters.
+    #[cfg(feature = "bench-breakdown")]
+    pub async fn merkleize_breakdown<E, C, I>(
+        self,
+        db: &super::db::Db<F, E, C, I, H, update::Ordered<K, V>, N, S>,
+        metadata: Option<V::Value>,
+        breakdown: &mut crate::qmdb::breakdown::MerkleizeBreakdown,
+    ) -> Result<Arc<MerkleizedBatch<F, H::Digest, update::Ordered<K, V>, N, S>>, Error<F>>
+    where
+        E: Context,
+        C: Mutable<Item = Operation<F, update::Ordered<K, V>>>,
+        I: crate::index::Ordered<Value = Location<F>> + 'static,
+    {
+        let Self {
+            inner,
+            grafted_parent,
+            bitmap_parent,
+        } = self;
+        let inner = inner
+            .merkleize_with_floor_scan(
+                &db.any,
+                metadata,
+                StagedUpdates::<F, update::Ordered<K, V>>::new(),
+                |floor, tip, limit, out| fill_candidates(&bitmap_parent, floor, tip, limit, out),
+                Some(breakdown),
+            )
+            .await?;
+        compute_current_layer(inner, db, &grafted_parent, &bitmap_parent, Some(breakdown)).await
     }
 }
 
@@ -751,6 +848,8 @@ async fn compute_current_layer<F, E, U, C, I, H, const N: usize, S>(
     current_db: &super::db::Db<F, E, C, I, H, U, N, S>,
     grafted_parent: &Arc<merkle::batch::MerkleizedBatch<F, H::Digest, S>>,
     bitmap_parent: &BitmapBatch<N>,
+    #[cfg(feature = "bench-breakdown")]
+    mut breakdown: Option<&mut crate::qmdb::breakdown::MerkleizeBreakdown>,
 ) -> Result<Arc<MerkleizedBatch<F, H::Digest, U, N, S>>, Error<F>>
 where
     F: Graftable,
@@ -766,6 +865,8 @@ where
     let batch_base = inner.bounds.total_size - batch_len as u64;
 
     // Build chunk overlay: materialized bytes for every dirty chunk.
+    #[cfg(feature = "bench-breakdown")]
+    let t_overlay = breakdown.as_ref().map(|_| std::time::Instant::now());
     let overlay = build_chunk_overlay::<F, U, _, N>(
         bitmap_parent,
         batch_len,
@@ -773,6 +874,10 @@ where
         &inner.diff,
         &inner.ancestor_diffs,
     );
+    #[cfg(feature = "bench-breakdown")]
+    if let Some(bd) = breakdown.as_deref_mut() {
+        bd.current_overlay_ns += t_overlay.unwrap().elapsed().as_nanos() as u64;
+    }
 
     let grafting_height = grafting::height::<N>();
     let ops_tree_adapter =
@@ -815,6 +920,12 @@ where
     chunk_indices_to_update.extend(graftable_parent..graftable_overlay);
     chunk_indices_to_update.sort_unstable();
     chunk_indices_to_update.dedup();
+    #[cfg(feature = "bench-breakdown")]
+    let t_graft = breakdown.as_ref().map(|_| std::time::Instant::now());
+    #[cfg(feature = "bench-breakdown")]
+    if let Some(bd) = breakdown.as_deref_mut() {
+        bd.dirty_chunks_grafted = chunk_indices_to_update.len() as u64;
+    }
     let chunks_to_update = chunk_indices_to_update.into_iter().map(|idx| {
         let chunk = overlay
             .get(idx)
@@ -899,6 +1010,11 @@ where
         &ops_root,
     )
     .await?;
+
+    #[cfg(feature = "bench-breakdown")]
+    if let Some(bd) = breakdown.as_deref_mut() {
+        bd.current_graft_ns += t_graft.unwrap().elapsed().as_nanos() as u64;
+    }
 
     Ok(Arc::new(MerkleizedBatch {
         inner,
@@ -1219,6 +1335,59 @@ mod trait_impls {
             metadata: Option<V::Value>,
         ) -> Result<Self::Merkleized, crate::qmdb::Error<F>> {
             self.merkleize(db, metadata).await
+        }
+    }
+
+    #[cfg(feature = "bench-breakdown")]
+    use crate::qmdb::any::traits::UnmerkleizedBatchBreakdown;
+
+    #[cfg(feature = "bench-breakdown")]
+    impl<F, K, V, H, E, C, I, const N: usize, S>
+        UnmerkleizedBatchBreakdown<CurrentDb<F, E, C, I, H, update::Unordered<K, V>, N, S>>
+        for UnmerkleizedBatch<F, H, update::Unordered<K, V>, N, S>
+    where
+        F: Graftable,
+        K: Key,
+        V: ValueEncoding + 'static,
+        H: Hasher,
+        E: Context,
+        C: Mutable<Item = Operation<F, update::Unordered<K, V>>>,
+        I: UnorderedIndex<Value = Location<F>> + 'static,
+        S: Strategy,
+        Operation<F, update::Unordered<K, V>>: Codec,
+    {
+        async fn merkleize_breakdown(
+            self,
+            db: &CurrentDb<F, E, C, I, H, update::Unordered<K, V>, N, S>,
+            metadata: Option<V::Value>,
+            breakdown: &mut crate::qmdb::breakdown::MerkleizeBreakdown,
+        ) -> Result<Self::Merkleized, crate::qmdb::Error<F>> {
+            self.merkleize_breakdown(db, metadata, breakdown).await
+        }
+    }
+
+    #[cfg(feature = "bench-breakdown")]
+    impl<F, K, V, H, E, C, I, const N: usize, S>
+        UnmerkleizedBatchBreakdown<CurrentDb<F, E, C, I, H, update::Ordered<K, V>, N, S>>
+        for UnmerkleizedBatch<F, H, update::Ordered<K, V>, N, S>
+    where
+        F: Graftable,
+        K: Key,
+        V: ValueEncoding + 'static,
+        H: Hasher,
+        E: Context,
+        C: Mutable<Item = Operation<F, update::Ordered<K, V>>>,
+        I: crate::index::Ordered<Value = Location<F>> + 'static,
+        S: Strategy,
+        Operation<F, update::Ordered<K, V>>: Codec,
+    {
+        async fn merkleize_breakdown(
+            self,
+            db: &CurrentDb<F, E, C, I, H, update::Ordered<K, V>, N, S>,
+            metadata: Option<V::Value>,
+            breakdown: &mut crate::qmdb::breakdown::MerkleizeBreakdown,
+        ) -> Result<Self::Merkleized, crate::qmdb::Error<F>> {
+            self.merkleize_breakdown(db, metadata, breakdown).await
         }
     }
 
