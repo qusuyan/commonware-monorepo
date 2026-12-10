@@ -2,6 +2,8 @@
 #![allow(dead_code, unused_imports, unused_macros)]
 mod common;
 mod cpu_workload;
+mod reuse_replay;
+mod reuse_trace;
 
 use common::{
     AnyUFixBTreeDb, CurOFixDb, WriteSampler, WriteType,
@@ -310,7 +312,14 @@ fn main() {
         args.truncate(args.len() - 1);
     }
     if args.is_empty() || args == ["--help"] || args == ["-h"] {
-        println!("{HELP}");
+        println!("{HELP}\n{}", reuse_replay::HELP);
+        return;
+    }
+    if let Some(result) = reuse_replay::dispatch(&args, false) {
+        if let Err(error) = result {
+            eprintln!("{error}\n{}", reuse_replay::HELP);
+            std::process::exit(1);
+        }
         return;
     }
     if let Err(error) = parse(&args).and_then(run) {

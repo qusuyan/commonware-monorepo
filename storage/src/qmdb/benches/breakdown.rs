@@ -1,12 +1,16 @@
 //! Latency breakdown benchmark target for QMDB batch merkleization.
 #![allow(dead_code, unused_imports, unused_macros)]
 mod common;
+mod cpu_workload;
+mod reuse_replay;
+mod reuse_trace;
 
 use common::{
     AnyUFixBTreeDb, CurOFixDb, Digest, WriteSampler, WriteType,
     merkleize_config::Descriptor,
-    parse_write_skew, prepare_sampled_writes, stage_prepared_writes,
+    parse_write_skew, prepare_sampled_writes,
     snapshots::{self, ReuseMode, Variant},
+    stage_prepared_writes,
 };
 use commonware_runtime::{Runner as _, Supervisor as _, tokio};
 use commonware_storage::{
@@ -122,7 +126,9 @@ fn stats_for(mut values: Vec<f64>) -> Value {
     } else {
         values[n / 2]
     };
-    let p95_idx = ((n as f64 * 0.95).ceil() as usize).saturating_sub(1).min(n - 1);
+    let p95_idx = ((n as f64 * 0.95).ceil() as usize)
+        .saturating_sub(1)
+        .min(n - 1);
     let p95 = values[p95_idx];
     let stddev = if n > 1 {
         Some((values.iter().map(|v| (v - mean).powi(2)).sum::<f64>() / (n - 1) as f64).sqrt())
@@ -357,7 +363,10 @@ fn run(options: Options) -> io::Result<()> {
         .write(true)
         .create_new(true)
         .open(options.output.join("summary.csv"))?;
-    writeln!(csv_file, "metric,mean,median,p95,min,max,stddev,percent_of_total")?;
+    writeln!(
+        csv_file,
+        "metric,mean,median,p95,min,max,stddev,percent_of_total"
+    )?;
     for name in stage_names {
         let st = &summary["stages"][name];
         writeln!(
@@ -397,7 +406,14 @@ fn main() {
         args.truncate(args.len() - 1);
     }
     if args.is_empty() || args == ["--help"] || args == ["-h"] {
-        println!("{HELP}");
+        println!("{HELP}\n{}", reuse_replay::HELP);
+        return;
+    }
+    if let Some(result) = reuse_replay::dispatch(&args, true) {
+        if let Err(error) = result {
+            eprintln!("{error}\n{}", reuse_replay::HELP);
+            std::process::exit(1);
+        }
         return;
     }
     if let Err(error) = parse(&args).and_then(run) {

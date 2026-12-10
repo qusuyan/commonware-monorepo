@@ -104,7 +104,8 @@ impl DbAny<mmb::Family> for Db {
         unreachable!()
     }
     async fn commit(self) -> Result<Self, Error<mmb::Family>> {
-        unreachable!()
+        self.0.push("commit");
+        Ok(self)
     }
     async fn sync(self) -> Result<Self, Error<mmb::Family>> {
         unreachable!()
@@ -207,5 +208,71 @@ fn boundaries_and_accounting_failure() {
                     .is_err()
             );
         }
+    });
+}
+
+#[test]
+fn replay_retains_one_batch_and_times_each_phase() {
+    deterministic::Runner::default().start(|_| async move {
+        let events = Events::default();
+        let mut recorder = Recording {
+            events: events.clone(),
+            fail_finish: false,
+        };
+        let root = Sha256::hash(&[b"root"]);
+        let (db, sample) = cpu_workload::replay_batch(
+            Db(events.clone()),
+            &[(root, Some(root))],
+            true,
+            &mut recorder,
+            &mut cpu_workload::Plain,
+        )
+        .await
+        .unwrap();
+        assert!(
+            sample.application.is_some()
+                && sample.commit.is_some()
+                && sample.end_to_end_ns.is_some()
+        );
+        assert_eq!(
+            *events.0.lock(),
+            vec![
+                "start",
+                "new_batch",
+                "write",
+                "merkleize",
+                "batch_root",
+                "finish",
+                "start",
+                "apply",
+                "drop_batch",
+                "finish",
+                "start",
+                "commit",
+                "finish",
+                "check_root"
+            ]
+        );
+        events.0.lock().clear();
+        let (_, sample) =
+            cpu_workload::replay_batch(db, &[], false, &mut recorder, &mut cpu_workload::Plain)
+                .await
+                .unwrap();
+        assert!(
+            sample.application.is_none()
+                && sample.commit.is_none()
+                && sample.end_to_end_ns.is_none()
+        );
+        assert_eq!(
+            *events.0.lock(),
+            vec![
+                "start",
+                "new_batch",
+                "merkleize",
+                "batch_root",
+                "finish",
+                "drop_batch"
+            ]
+        );
     });
 }
